@@ -18,6 +18,11 @@ dist/
 *.CT.BAK
 *.cetrainer
 
+# Local trainer settings & logs
+doa6lr_settings.json
+doa6lr_trainer.log
+*.log
+
 # OS & Editor files
 Thumbs.db
 ehthumbs.db

@@ -8,7 +8,7 @@
       <AssemblerScript>[ENABLE]
 {$lua}
 if syntaxcheck then return end
-if not doa6lr_init() then
+if not doa6lr_init(true) then
   error("Failed to attach or locate DOA6LR.exe symbols. Make sure DOA6LR.exe is running!")
 end
 if not doa6lr_isOffline() then
@@ -111,6 +111,18 @@ doa6lr_refill_p1_break()
 {$lua}
 if syntaxcheck then return end
 doa6lr_refill_p1_health()
+{$asm}
+[DISABLE]
+</AssemblerScript>
+        </CheatEntry>
+        <CheatEntry>
+          <ID>52</ID>
+          <Description>"Drain P2 Break Gauge (One-Shot)"</Description>
+          <VariableType>Auto Assembler Script</VariableType>
+          <AssemblerScript>[ENABLE]
+{$lua}
+if syntaxcheck then return end
+doa6lr_drain_p2_break()
 {$asm}
 [DISABLE]
 </AssemblerScript>
@@ -231,6 +243,10 @@ globalalloc(DOA6LR_ScoreTaskPtr,8,DOA6LR.exe)
 globalalloc(DOA6LR_ScoreMultVal,4,DOA6LR.exe)
 globalalloc(DOA6LR_ScoreMaxMode,4,DOA6LR.exe)
 label(return_score)
+label(score_online_ok)
+label(score_chk_max)
+label(score_online_abort)
+label(score_done)
 
 DOA6LR_ScoreMultVal:
   dd 0A
@@ -242,6 +258,12 @@ newmem_score:
   mov [DOA6LR_ScoreTaskPtr], rbx
   imul rax, [rbx+160]
   push rcx
+  mov rcx, [DOA6LR_OnlineObjPtr]
+  test rcx, rcx
+  jz score_online_ok
+  cmp byte ptr [rcx+8F8], 05
+  jb short score_online_abort
+score_online_ok:
   mov ecx, [DOA6LR_ScoreMultVal]
   cmp ecx, 01
   jle short score_chk_max
@@ -252,6 +274,9 @@ score_chk_max:
   je short score_done
   mov eax, 05F5E0FF
 score_done:
+  pop rcx
+  jmp return_score
+score_online_abort:
   pop rcx
   jmp return_score
 
@@ -302,6 +327,8 @@ aobscanmodule(INJ_TIMESCALE,DOA6LR.exe,?? ?? ?? ?? ?? ?? ?? ?? F3 48 0F 2A C0 F3
 alloc(newmem_speed,128,INJ_TIMESCALE)
 globalalloc(DOA6LR_TimeScaleVal,4,DOA6LR.exe)
 label(return_speed)
+label(speed_online_ok)
+label(speed_online_abort)
 
 DOA6LR_TimeScaleVal:
   dd (float)1.5
@@ -309,7 +336,18 @@ DOA6LR_TimeScaleVal:
 newmem_speed:
   mov eax, [rcx+10]
   movss xmm1, [rcx+14]
+  push rcx
+  mov rcx, [DOA6LR_OnlineObjPtr]
+  test rcx, rcx
+  jz speed_online_ok
+  cmp byte ptr [rcx+8F8], 05
+  jb short speed_online_abort
+speed_online_ok:
+  pop rcx
   mulss xmm1, [DOA6LR_TimeScaleVal]
+  jmp return_speed
+speed_online_abort:
+  pop rcx
   jmp return_speed
 
 INJ_TIMESCALE:
@@ -333,40 +371,6 @@ dealloc(newmem_speed)
               <Address>DOA6LR_TimeScaleVal</Address>
             </CheatEntry>
           </CheatEntries>
-        </CheatEntry>
-        <CheatEntry>
-          <ID>18</ID>
-          <Description>"CE Native Speedhack 2.0x (Alternative)"</Description>
-          <VariableType>Auto Assembler Script</VariableType>
-          <AssemblerScript>[ENABLE]
-{$lua}
-if syntaxcheck then return end
-doa6lr_assert_offline()
-speedhack_setSpeed(2.0)
-{$asm}
-[DISABLE]
-{$lua}
-if syntaxcheck then return end
-speedhack_setSpeed(1.0)
-{$asm}
-</AssemblerScript>
-        </CheatEntry>
-        <CheatEntry>
-          <ID>19</ID>
-          <Description>"CE Native Slow Motion 0.4x (Alternative)"</Description>
-          <VariableType>Auto Assembler Script</VariableType>
-          <AssemblerScript>[ENABLE]
-{$lua}
-if syntaxcheck then return end
-doa6lr_assert_offline()
-speedhack_setSpeed(0.4)
-{$asm}
-[DISABLE]
-{$lua}
-if syntaxcheck then return end
-speedhack_setSpeed(1.0)
-{$asm}
-</AssemblerScript>
         </CheatEntry>
       </CheatEntries>
     </CheatEntry>
@@ -455,38 +459,6 @@ end
 [DISABLE]
 </AssemblerScript>
         </CheatEntry>
-        <CheatEntry>
-          <ID>30</ID>
-          <Description>"Character Points Slots (SaveData + 0x5EDC)"</Description>
-          <Options moHideChildren="1"/>
-          <GroupHeader>1</GroupHeader>
-          <CheatEntries>
-            <CheatEntry>
-              <ID>31</ID>
-              <Description>"Character Slot 0 Points"</Description>
-              <VariableType>4 Bytes</VariableType>
-              <Address>[DOA6LR_SaveDataPtr]+5EDC</Address>
-            </CheatEntry>
-            <CheatEntry>
-              <ID>32</ID>
-              <Description>"Character Slot 1 Points"</Description>
-              <VariableType>4 Bytes</VariableType>
-              <Address>[DOA6LR_SaveDataPtr]+5EE0</Address>
-            </CheatEntry>
-            <CheatEntry>
-              <ID>33</ID>
-              <Description>"Character Slot 2 Points"</Description>
-              <VariableType>4 Bytes</VariableType>
-              <Address>[DOA6LR_SaveDataPtr]+5EE4</Address>
-            </CheatEntry>
-            <CheatEntry>
-              <ID>34</ID>
-              <Description>"Character Slot 3 Points"</Description>
-              <VariableType>4 Bytes</VariableType>
-              <Address>[DOA6LR_SaveDataPtr]+5EE8</Address>
-            </CheatEntry>
-          </CheatEntries>
-        </CheatEntry>
       </CheatEntries>
     </CheatEntry>
     <CheatEntry>
@@ -565,16 +537,19 @@ local initialized = false
 local lastP1, lastP2 = 0, 0
 local dmgState = { p1_inf = false, p2_ohko = false, hookInstalled = false }
 local brkState = { p1_max = false, p2_empty = false, hookInstalled = false }
+local symAddr = { owner = 0, reward = 0, fmap = 0, score = 0, online = 0, save = 0 }
+local tickCount = 0
 
 local function aob_first(pattern)
   local res = AOBScanModule(TARGET_PROC, pattern)
-  if res and res.Count &gt; 0 then
-    local addr = getAddressSafe(res[0])
+  if not res then return nil end
+  if res.Count ~= 1 then
     res.destroy()
-    return addr
+    return nil
   end
-  if res then res.destroy() end
-  return nil
+  local addr = getAddressSafe(res[0])
+  res.destroy()
+  return addr
 end
 
 local function rip_target(inst_addr, op_len)
@@ -595,14 +570,18 @@ end
 
 local function sync_fighter_symbol(sym_name, cached, value)
   if value ~= cached then
-    unregisterSymbol(sym_name)
+    pcall(unregisterSymbol, sym_name)
     if value ~= 0 then registerSymbol(sym_name, value) end
   end
   return value
 end
 
 function doa6lr_isOffline()
-  local online_ptr_sym = getAddressSafe("DOA6LR_OnlineObjPtr")
+  local online_ptr_sym = symAddr.online
+  if not online_ptr_sym or online_ptr_sym == 0 then
+    online_ptr_sym = getAddressSafe("DOA6LR_OnlineObjPtr")
+    symAddr.online = online_ptr_sym or 0
+  end
   if not online_ptr_sym or online_ptr_sym == 0 then return true end
   local obj = readQword(online_ptr_sym)
   if not obj or obj == 0 then return true end
@@ -612,14 +591,18 @@ function doa6lr_isOffline()
 end
 
 function doa6lr_assert_offline()
-  doa6lr_init()
+  doa6lr_init(false)
   if not doa6lr_isOffline() then
     error("Offline safety guard: Online mode detected (flag &lt; 5). Cheats are blocked online.")
   end
 end
 
 function doa6lr_update_fighters()
-  local fmap_sym = getAddressSafe("DOA6LR_FighterMapPtr")
+  local fmap_sym = symAddr.fmap
+  if not fmap_sym or fmap_sym == 0 then
+    fmap_sym = getAddressSafe("DOA6LR_FighterMapPtr")
+    symAddr.fmap = fmap_sym or 0
+  end
   if not fmap_sym or fmap_sym == 0 then return end
   local fmap = readQword(fmap_sym)
   local head = (fmap and fmap ~= 0) and readQword(fmap) or 0
@@ -632,14 +615,14 @@ function doa6lr_update_fighters()
   lastP2 = sync_fighter_symbol("DOA6LR_P2Fighter", lastP2, p2)
 end
 
-function doa6lr_init()
+function doa6lr_init(force)
   if getOpenedProcessID() == 0 then
     local pid = getProcessIDFromProcessName(TARGET_PROC)
     if not pid or pid == 0 then return false end
     openProcess(pid)
   end
 
-  if initialized and getAddressSafe("DOA6LR_FighterMapPtr") then
+  if not force and initialized and symAddr.fmap ~= 0 then
     doa6lr_update_fighters()
     return true
   end
@@ -658,7 +641,7 @@ function doa6lr_init()
   local rel_save = readInteger(save_call_aob + 1, true)
   local get_save_fn = save_call_aob + 5 + rel_save
   local save_ptr = nil
-  for off = 0x20, 0x50 do
+  for off = 0x20, 0x54 do
     local b0, b1, b2 = readBytes(get_save_fn + off, 3)
     if b0 == 0x48 and b1 == 0x8B and b2 == 0x05 then
       save_ptr = rip_target(get_save_fn + off, 3)
@@ -667,16 +650,38 @@ function doa6lr_init()
   end
   if not save_ptr then return false end
 
-  registerSymbol("DOA6LR_OwnerPtr", rip_target(owner_aob, 3))
-  registerSymbol("DOA6LR_RewardPtr", rip_target(reward_aob, 3))
-  registerSymbol("DOA6LR_FighterMapPtr", rip_target(fmap_aob, 3))
-  registerSymbol("DOA6LR_ScoreGlobalPtr", rip_target(score_aob, 3))
-  registerSymbol("DOA6LR_OnlineObjPtr", rip_target(online_aob, 3))
-  registerSymbol("DOA6LR_SaveDataPtr", save_ptr)
+  local owner_ptr = rip_target(owner_aob, 3)
+  local reward_ptr = rip_target(reward_aob, 3)
+  local fmap_ptr = rip_target(fmap_aob, 3)
+  local score_ptr = rip_target(score_aob, 3)
+  local online_ptr = rip_target(online_aob, 3)
+  if not (owner_ptr and reward_ptr and fmap_ptr and score_ptr and online_ptr) then
+    return false
+  end
+
+  local symbols = {
+    { "DOA6LR_OwnerPtr", owner_ptr },
+    { "DOA6LR_RewardPtr", reward_ptr },
+    { "DOA6LR_FighterMapPtr", fmap_ptr },
+    { "DOA6LR_ScoreGlobalPtr", score_ptr },
+    { "DOA6LR_OnlineObjPtr", online_ptr },
+    { "DOA6LR_SaveDataPtr", save_ptr },
+  }
+  for _, item in ipairs(symbols) do
+    pcall(unregisterSymbol, item[1])
+    registerSymbol(item[1], item[2])
+  end
+
+  symAddr.owner = owner_ptr
+  symAddr.reward = reward_ptr
+  symAddr.fmap = fmap_ptr
+  symAddr.score = score_ptr
+  symAddr.online = online_ptr
+  symAddr.save = save_ptr
 
   initialized = true
-  unregisterSymbol("DOA6LR_P1Fighter")
-  unregisterSymbol("DOA6LR_P2Fighter")
+  pcall(unregisterSymbol, "DOA6LR_P1Fighter")
+  pcall(unregisterSymbol, "DOA6LR_P2Fighter")
   lastP1, lastP2 = 0, 0
   doa6lr_update_fighters()
   return true
@@ -932,54 +937,134 @@ function doa6lr_drain_p2_break()
   write_p2_break(lastP2)
 end
 
+-- Online lock: neutralise hooks/patch bytes if online state is entered mid-session
+function doa6lr_enforce_online_lock()
+  local dmg_cfg = getAddressSafe("DOA6LR_DmgCfg")
+  if dmg_cfg and dmg_cfg ~= 0 then
+    writeInteger(dmg_cfg, 0)
+    writeInteger(dmg_cfg + 4, 0)
+  end
+  dmgState.p1_inf, dmgState.p2_ohko = false, false
+  if dmgState.hookInstalled then
+    pcall(autoAssemble, DMG_HOOK_DISABLE)
+    dmgState.hookInstalled = false
+  end
+
+  local brk_cfg = getAddressSafe("DOA6LR_BrkCfg")
+  if brk_cfg and brk_cfg ~= 0 then
+    writeInteger(brk_cfg, 0)
+    writeInteger(brk_cfg + 4, 0)
+  end
+  brkState.p1_max, brkState.p2_empty = false, false
+  if brkState.hookInstalled then
+    pcall(autoAssemble, BRK_HOOK_DISABLE)
+    brkState.hookInstalled = false
+  end
+
+  local score_max = getAddressSafe("DOA6LR_ScoreMaxMode")
+  if score_max and score_max ~= 0 then writeInteger(score_max, 0) end
+  local score_mult = getAddressSafe("DOA6LR_ScoreMultVal")
+  if score_mult and score_mult ~= 0 then writeInteger(score_mult, 1) end
+  local score_base = getAddressSafe("INJ_SCOREMUL")
+  if score_base and score_base ~= 0 and readBytes(score_base, 1, false) == 0xE9 then
+    writeBytes(score_base, 0x48, 0x0F, 0xAF, 0x83, 0x60, 0x01, 0x00, 0x00)
+  end
+
+  local speed_val = getAddressSafe("DOA6LR_TimeScaleVal")
+  if speed_val and speed_val ~= 0 then writeFloat(speed_val, 1.0) end
+  local speed_base = getAddressSafe("INJ_TIMESCALE")
+  if speed_base and speed_base ~= 0 and readBytes(speed_base, 1, false) == 0xE9 then
+    writeBytes(speed_base, 0x8B, 0x41, 0x10, 0xF3, 0x0F, 0x10, 0x49, 0x14)
+  end
+
+  local t1 = getAddressSafe("INJ_TIMER1")
+  if t1 and t1 ~= 0 and readBytes(t1 + 0x0E, 1, false) == 0x90 then
+    writeBytes(t1 + 0x0E, 0xF3, 0x0F, 0x11, 0x45, 0x08)
+  end
+  local t2 = getAddressSafe("INJ_TIMER2")
+  if t2 and t2 ~= 0 and readBytes(t2 + 0x0E, 1, false) == 0x90 then
+    writeBytes(t2 + 0x0E, 0xF3, 0x0F, 0x11, 0x46, 0x08)
+  end
+  local c1 = getAddressSafe("INJ_CHAL1")
+  if c1 and c1 ~= 0 and readBytes(c1 + 0x04, 1, false) == 0xB0 then
+    writeBytes(c1 + 0x04, 0x0F, 0x9D, 0xC0)
+  end
+  local c2 = getAddressSafe("INJ_CHAL2")
+  if c2 and c2 ~= 0 and readBytes(c2 + 0x04, 1, false) == 0xB0 then
+    writeBytes(c2 + 0x04, 0x0F, 0x9D, 0xC0)
+  end
+  local qw = getAddressSafe("INJ_QUESTWIN")
+  if qw and qw ~= 0 and readBytes(qw + 0x08, 1, false) == 0xC6 then
+    writeBytes(qw + 0x08, 0x38, 0x08, 0x0F, 0x94, 0x45, 0xD8)
+  end
+  local qs = getAddressSafe("INJ_QUESTSTARS")
+  if qs and qs ~= 0 and readBytes(qs + 0x16 + 3, 1, false) == 0x28 then
+    writeBytes(qs + 0x16, 0x0F, 0xB6, 0x81, 0x24, 0x01, 0x00, 0x00)
+  end
+end
+
 -- Auto-attach &amp; periodic fighter pointer refresh timer
+local function reset_attach_state()
+  initialized = false
+  lastP1, lastP2 = 0, 0
+  dmgState.hookInstalled, dmgState.p1_inf, dmgState.p2_ohko = false, false, false
+  brkState.hookInstalled, brkState.p1_max, brkState.p2_empty = false, false, false
+  symAddr.owner, symAddr.reward, symAddr.fmap, symAddr.score, symAddr.online, symAddr.save = 0, 0, 0, 0, 0, 0
+end
+
 if doa6lr_timer then doa6lr_timer.destroy() end
 doa6lr_timer = createTimer(nil, true)
 doa6lr_timer.Interval = 250
 doa6lr_timer.OnTimer = function(t)
-  local pid = getProcessIDFromProcessName(TARGET_PROC)
-  if not pid or pid == 0 then
-    initialized = false
-    lastP1, lastP2 = 0, 0
-    dmgState.hookInstalled = false
-    brkState.hookInstalled = false
-    return
+  tickCount = tickCount + 1
+  if tickCount % 4 == 1 then
+    local pid = getProcessIDFromProcessName(TARGET_PROC)
+    if not pid or pid == 0 then
+      reset_attach_state()
+      return
+    end
+    if getOpenedProcessID() ~= pid then
+      reset_attach_state()
+      openProcess(pid)
+    end
   end
 
-  if getOpenedProcessID() ~= pid then
-    initialized = false
-    lastP1, lastP2 = 0, 0
-    dmgState.hookInstalled, dmgState.p1_inf, dmgState.p2_ohko = false, false, false
-    brkState.hookInstalled, brkState.p1_max, brkState.p2_empty = false, false, false
-    openProcess(pid)
-  end
+  if getOpenedProcessID() == 0 then return end
 
   if not initialized then
-    pcall(doa6lr_init)
+    pcall(doa6lr_init, false)
     return
   end
 
-  pcall(doa6lr_update_fighters)
-  if not doa6lr_isOffline() then return end
-
-  if lastP1 &gt; 0 then
-    if dmgState.p1_inf and readInteger(lastP1 + 0x1758) ~= 0 then
-      pcall(write_p1_health, lastP1)
+  pcall(function()
+    if tickCount % 2 == 0 then
+      doa6lr_update_fighters()
     end
-    if brkState.p1_max then
-      local cur = readSmallInteger(lastP1 + 0x580)
-      local mx = readSmallInteger(lastP1 + 0x582)
-      if cur and mx and mx &gt; 0 and cur &lt; mx then
-        pcall(write_p1_break, lastP1, mx)
+
+    if not doa6lr_isOffline() then
+      doa6lr_enforce_online_lock()
+      return
+    end
+
+    if lastP1 &gt; 0 then
+      if dmgState.p1_inf and readInteger(lastP1 + 0x1758) ~= 0 then
+        write_p1_health(lastP1)
+      end
+      if brkState.p1_max then
+        local cur = readSmallInteger(lastP1 + 0x580)
+        local mx = readSmallInteger(lastP1 + 0x582)
+        if cur and mx and mx &gt; 0 and cur &lt; mx then
+          write_p1_break(lastP1, mx)
+        end
       end
     end
-  end
-  if brkState.p2_empty and lastP2 &gt; 0 then
-    local cur = readSmallInteger(lastP2 + 0x580)
-    if cur and cur &gt; 0 then
-      pcall(write_p2_break, lastP2)
+    if brkState.p2_empty and lastP2 &gt; 0 then
+      local cur = readSmallInteger(lastP2 + 0x580)
+      if cur and cur &gt; 0 then
+        write_p2_break(lastP2)
+      end
     end
-  end
+  end)
 end
 </LuaScript>
 </CheatTable>

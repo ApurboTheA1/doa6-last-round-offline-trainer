@@ -10,8 +10,9 @@ from __future__ import annotations
 
 import ctypes
 import ctypes.wintypes as wt
-import re
+import functools
 import struct
+import time
 from dataclasses import dataclass
 from typing import Callable, Dict, List, Optional, Tuple
 
@@ -41,11 +42,20 @@ _U64 = struct.Struct("<Q")
 _I32 = struct.Struct("<i")
 _F32 = struct.Struct("<f")
 _PAIR_U64_SKIP8 = struct.Struct("<Q8xQ")
-_NODE_HEADER = struct.Struct("<B6xBQ")          # +0x19 is_nil (1B), skip 6B, +0x20 key (1B), +0x28 slot (8B)
+_NODE_HEADER = struct.Struct("<B6xB7xQ")        # +0x19 is_nil (1B), skip 6B, +0x20 key (1B), skip 7B, +0x28 slot (8B)
 _FIGHTER_BREAK = struct.Struct("<HH")           # +0x580 break_cur (2B), +0x582 break_max (2B)
 _FIGHTER_HEALTH = struct.Struct("<IIIB")        # +0x1750 mode (4B), +0x1754 max_hp (4B), +0x1758 dmg (4B), +0x175C active (1B)
 _OWNER_ECO = struct.Struct("<I4xI")             # +0x00 money (4B), skip 4B, +0x08 owner_exp (4B)
 _REWARD_ECO = struct.Struct("<I4xI")            # +0x10 reward_money (4B), skip 4B, +0x18 reward_exp (4B)
+
+# One contiguous fighter read covers break gauge, status pointer, and health block.
+_FIGHTER_BLOCK_BASE = 0x580
+_FIGHTER_BLOCK_OFF_STATUS_PTR = 0xDF0 - _FIGHTER_BLOCK_BASE
+_FIGHTER_BLOCK_OFF_HEALTH = 0x1750 - _FIGHTER_BLOCK_BASE
+_FIGHTER_BLOCK_SIZE = _FIGHTER_HEALTH.size + _FIGHTER_BLOCK_OFF_HEALTH
+_FIGHTER_STATUS_ACTIVE_OFF = 0x3F0
+_FIGHTER_CACHE_TTL = 2.0
+_PTR_CACHE_TTL = 2.0
 
 
 class MEMORY_BASIC_INFORMATION(ctypes.Structure):
@@ -141,8 +151,28 @@ class Win32Memory:
             ctypes.c_size_t,
         ]
         self.k32.VirtualQueryEx.restype = ctypes.c_size_t
+        self.psapi.EnumProcessModulesEx.argtypes = [
+            wt.HANDLE,
+            ctypes.POINTER(wt.HMODULE),
+            wt.DWORD,
+            ctypes.POINTER(wt.DWORD),
+            wt.DWORD,
+        ]
+        self.psapi.EnumProcessModulesEx.restype = wt.BOOL
         self.u32.GetAsyncKeyState.argtypes = [ctypes.c_int]
         self.u32.GetAsyncKeyState.restype = ctypes.c_short
+        self.u32.GetForegroundWindow.argtypes = []
+        self.u32.GetForegroundWindow.restype = wt.HWND
+        self.u32.GetWindowThreadProcessId.argtypes = [wt.HWND, ctypes.POINTER(wt.DWORD)]
+        self.u32.GetWindowThreadProcessId.restype = wt.DWORD
+
+    def foreground_pid(self) -> int:
+        hwnd = self.u32.GetForegroundWindow()
+        if not hwnd:
+            return 0
+        pid = wt.DWORD()
+        self.u32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        return int(pid.value)
 
     def find_pid_by_name(self, exe_name: str) -> int:
         """Resolve PID natively via Toolhelp32 without spawning external processes."""
@@ -235,12 +265,7 @@ class AsmBuilder:
         return bytes(self.buf)
 
 
-def compile_aob(pattern: str) -> re.Pattern[bytes]:
-    tokens = pattern.strip().split()
-    parts = [b"." if tok in ("?", "??", "*") else re.escape(bytes([int(tok, 16)])) for tok in tokens]
-    return re.compile(b"".join(parts), re.DOTALL)
-
-
+@functools.lru_cache(maxsize=128)
 def _prepare_aob(pattern: str) -> Tuple[int, bytes, int, List[Tuple[int, int]]]:
     """Extract the longest fixed byte anchor plus remaining (offset, byte) checks."""
     tokens = pattern.strip().split()
@@ -320,6 +345,7 @@ class ResolvedSymbols:
     chal2_patch_va: int
     quest_win_patch_va: int
     quest_stars_patch_va: int
+    missing: Tuple[str, ...] = ()
 
 
 @dataclass
@@ -353,7 +379,6 @@ class GameSnapshot:
     live_score: int = 0
     p1: Optional[FighterSnapshot] = None
     p2: Optional[FighterSnapshot] = None
-    chara_points_sample: Tuple[int, ...] = ()
 
 
 # Shared config layout inside our 4KB near-cave page (starting at offset 0x000)
@@ -412,21 +437,41 @@ _STATIC_PATCH_SPECS: Dict[str, Tuple[Tuple[str, bytes, bytes], ...]] = {
     ),
 }
 
+_PATCH_ATTR_SYMBOLS: Dict[str, str] = {
+    "timer1_patch_va": "Timer1",
+    "timer2_patch_va": "Timer2",
+    "chal1_patch_va": "Challenge1",
+    "chal2_patch_va": "Challenge2",
+    "quest_win_patch_va": "QuestWin",
+    "quest_stars_patch_va": "QuestStars",
+}
+
+_HOOK_CANONICAL: Dict[str, bytes] = {
+    "ApplyDamage": b"\x44\x8B\x76\x20\x8B\x46\x1C",
+    "BreakHelper": b"\x80\x7B\x06\x00\x0F\xB7\xC7",
+    "ScoreMul": b"\x48\x0F\xAF\x83\x60\x01\x00\x00",
+    "TimeScale": b"\x8B\x41\x10\xF3\x0F\x10\x49\x14",
+}
+
 
 class DOA6LRMemoryEngine:
     """Manages attachment, scanning, live telemetry, inline patches, and code caves."""
 
     PROCESS_NAME = "DOA6LR.exe"
 
-    def __init__(self) -> None:
-        self.w32 = Win32Memory()
+    def __init__(self, win32: Optional[Win32Memory] = None) -> None:
+        self.w32 = win32 if win32 is not None else Win32Memory()
         self.handle: Optional[int] = None
         self.pid: int = 0
         self.syms: Optional[ResolvedSymbols] = None
         self.cave_base: int = 0
+        self.last_error: str = ""
         self.installed_hooks: Dict[str, Tuple[int, bytes]] = {}
         self.installed_patches: Dict[str, List[Tuple[int, bytes]]] = {}
+        self._fighter_cache: Optional[Dict[str, object]] = None
+        self._ptr_cache: Dict[str, Tuple[float, int]] = {}
         self._small_buf = (ctypes.c_ubyte * 64)()
+        self._fighter_block_buf = (ctypes.c_ubyte * _FIGHTER_BLOCK_SIZE)()
         self._rw_size = ctypes.c_size_t()
         self._old_prot = wt.DWORD()
         self._dummy_prot = wt.DWORD()
@@ -438,56 +483,91 @@ class DOA6LRMemoryEngine:
     def find_pid(self) -> int:
         return self.w32.find_pid_by_name(self.PROCESS_NAME)
 
+    def foreground_pid(self) -> int:
+        return self.w32.foreground_pid()
+
+    def require_symbols(self, *names: str) -> None:
+        if not self.syms:
+            raise RuntimeError("Not attached.")
+        missing = [name for name in names if name in self.syms.missing]
+        if missing:
+            raise RuntimeError("Feature unavailable — missing AOB signature(s): " + ", ".join(missing))
+
     def detach(self, restore_patches: bool = True) -> None:
-        if self.handle and restore_patches:
+        if self.handle:
+            if restore_patches:
+                try:
+                    self.disable_all_patches()
+                except Exception:
+                    pass
+                try:
+                    self.uninstall_all_hooks()
+                except Exception:
+                    pass
+            if self.cave_base:
+                try:
+                    self.w32.k32.VirtualFreeEx(
+                        self.handle, ctypes.c_void_p(self.cave_base), 0, MEM_RELEASE
+                    )
+                except Exception:
+                    pass
             try:
-                self.disable_all_patches()
-                self.uninstall_all_hooks()
-                if self.cave_base:
-                    self.w32.k32.VirtualFreeEx(self.handle, ctypes.c_void_p(self.cave_base), 0, MEM_RELEASE)
+                self.w32.k32.CloseHandle(self.handle)
             except Exception:
                 pass
         self.cave_base = 0
         self.installed_hooks.clear()
         self.installed_patches.clear()
-        if self.handle:
-            self.w32.k32.CloseHandle(self.handle)
+        self._fighter_cache = None
+        self._ptr_cache.clear()
         self.handle = None
         self.pid = 0
         self.syms = None
 
     def attach(self) -> bool:
+        self.last_error = ""
         pid = self.find_pid()
         if not pid:
+            self.last_error = "DOA6LR.exe is not running."
             self.detach(restore_patches=False)
             return False
         if self.handle and self.pid == pid and self.syms:
             if self.read_bytes(self.syms.base, 2) == b"MZ":
                 return True
-            self.detach(restore_patches=False)
+            self.detach(restore_patches=True)
 
-        self.detach(restore_patches=False)
+        self.detach(restore_patches=True)
         h = self.w32.k32.OpenProcess(PROCESS_ALL_ACCESS_NEEDED, False, pid)
         if not h:
+            err = ctypes.get_last_error()
+            if err == 5:
+                self.last_error = "OpenProcess access denied (WinError 5). Try running as administrator."
+            else:
+                self.last_error = f"OpenProcess failed (WinError {err})."
             return False
         self.handle = h
         self.pid = pid
 
         mods = (wt.HMODULE * 1024)()
         needed = wt.DWORD()
-        if not self.w32.psapi.EnumProcessModulesEx(h, mods, ctypes.sizeof(mods), ctypes.byref(needed), LIST_MODULES_ALL):
+        if not self.w32.psapi.EnumProcessModulesEx(
+            h, mods, ctypes.sizeof(mods), ctypes.byref(needed), LIST_MODULES_ALL
+        ):
+            self.last_error = f"EnumProcessModulesEx failed (WinError {ctypes.get_last_error()})."
             self.detach(restore_patches=False)
             return False
         base = mods[0]
         if not base:
+            self.last_error = "Could not resolve DOA6LR.exe module base address."
             self.detach(restore_patches=False)
             return False
 
         try:
             self.syms = self._scan_symbols(base)
-        except Exception:
+        except Exception as exc:
+            self.last_error = f"AOB symbol scan failed: {exc}"
             self.detach(restore_patches=False)
-            raise
+            return False
         return True
 
     def _read_into(self, addr: int, buf, size: int) -> int:
@@ -597,43 +677,52 @@ class DOA6LRMemoryEngine:
         text_rva, text_sz = self._get_text_section(base)
         text = bytearray(text_sz)
         chunk_sz = 0x100000
-        chunk_buf = (ctypes.c_ubyte * chunk_sz)()
-        chunk_mv = memoryview(chunk_buf)
         valid_bytes = 0
 
         for off in range(0, text_sz, chunk_sz):
-            sz = min(chunk_sz, text_sz - off)
-            got = self._read_into(base + text_rva + off, chunk_buf, sz)
-            valid_bytes += got
-            if got:
-                text[off : off + got] = chunk_mv[:got]
+            size = min(chunk_sz, text_sz - off)
+            buf = (ctypes.c_ubyte * size).from_buffer(text, off)
+            valid_bytes += self._read_into(base + text_rva + off, buf, size)
 
         if valid_bytes < text_sz // 2:
             raise RuntimeError("Failed to read decrypted .text section from DOA6LR.exe.")
 
         text_base_va = base + text_rva
-        hits_va = {
-            name: text_base_va + find_aob_unique(text, name, pat)
-            for name, (pat, _) in AOBS.items()
-        }
+        hits_va: Dict[str, int] = {}
+        missing: List[str] = []
+        for name, (pat, _) in AOBS.items():
+            try:
+                hits_va[name] = text_base_va + find_aob_unique(text, name, pat)
+            except (RuntimeError, ValueError):
+                missing.append(name)
+        if not hits_va:
+            raise RuntimeError(
+                "No AOB signatures matched in DOA6LR.exe .text (missing: " + ", ".join(missing) + ")."
+            )
 
         def rip_at(name: str) -> int:
-            va = hits_va[name]
+            va = hits_va.get(name)
+            if not va:
+                return 0
             off = va - text_base_va
             op_disp = AOBS[name][1]
             return va + op_disp + 4 + parse_rel32(text, off + op_disp)
 
-        # Resolve SaveData pointer inside GetSaveData()
-        save_call_va = hits_va["SaveDataCall"]
-        get_save_va = save_call_va + 5 + parse_rel32(text, save_call_va - text_base_va + 1)
-        get_save_bytes = self.read_bytes(get_save_va, 0x60)
+        def patch_site(name: str) -> int:
+            va = hits_va.get(name)
+            return va + AOBS[name][1] if va else 0
+
         save_ptr_va = 0
-        for o in range(0x20, min(0x55, len(get_save_bytes) - 7)):
-            if get_save_bytes[o : o + 3] == b"\x48\x8B\x05":
-                save_ptr_va = get_save_va + o + 7 + parse_rel32(get_save_bytes, o + 3)
-                break
+        if "SaveDataCall" in hits_va:
+            save_call_va = hits_va["SaveDataCall"]
+            get_save_va = save_call_va + 5 + parse_rel32(text, save_call_va - text_base_va + 1)
+            get_save_bytes = self.read_bytes(get_save_va, 0x60)
+            for o in range(0x20, min(0x55, len(get_save_bytes) - 7)):
+                if get_save_bytes[o : o + 3] == b"\x48\x8B\x05":
+                    save_ptr_va = get_save_va + o + 7 + parse_rel32(get_save_bytes, o + 3)
+                    break
         if not save_ptr_va:
-            raise RuntimeError("Failed to resolve SaveData pointer inside GetSaveData.")
+            missing.append("SaveData")
 
         return ResolvedSymbols(
             base=base,
@@ -645,16 +734,17 @@ class DOA6LRMemoryEngine:
             fighter_map_ptr_va=rip_at("FighterMap"),
             score_global_ptr_va=rip_at("ScoreGlobal"),
             online_obj_ptr_va=rip_at("OnlineLobby"),
-            apply_dmg_va=hits_va["ApplyDamage"],
-            break_helper_va=hits_va["BreakHelper"],
-            score_mul_va=hits_va["ScoreMul"],
-            timescale_va=hits_va["TimeScale"],
-            timer1_patch_va=hits_va["Timer1"] + AOBS["Timer1"][1],
-            timer2_patch_va=hits_va["Timer2"] + AOBS["Timer2"][1],
-            chal1_patch_va=hits_va["Challenge1"] + AOBS["Challenge1"][1],
-            chal2_patch_va=hits_va["Challenge2"] + AOBS["Challenge2"][1],
-            quest_win_patch_va=hits_va["QuestWin"] + AOBS["QuestWin"][1],
-            quest_stars_patch_va=hits_va["QuestStars"] + AOBS["QuestStars"][1],
+            apply_dmg_va=hits_va.get("ApplyDamage", 0),
+            break_helper_va=hits_va.get("BreakHelper", 0),
+            score_mul_va=hits_va.get("ScoreMul", 0),
+            timescale_va=hits_va.get("TimeScale", 0),
+            timer1_patch_va=patch_site("Timer1"),
+            timer2_patch_va=patch_site("Timer2"),
+            chal1_patch_va=patch_site("Challenge1"),
+            chal2_patch_va=patch_site("Challenge2"),
+            quest_win_patch_va=patch_site("QuestWin"),
+            quest_stars_patch_va=patch_site("QuestStars"),
+            missing=tuple(missing),
         )
 
     def ensure_cave_page(self) -> int:
@@ -762,7 +852,7 @@ class DOA6LRMemoryEngine:
         assert self.syms and self.cave_base
         patch_va = self.syms.apply_dmg_va
         cave_va = self.cave_base + CAVE_APPLY_DMG_OFF
-        orig = self._read_canonical_or_verify(patch_va, b"\x44\x8B\x76\x20\x8B\x46\x1C", "ApplyDamage")
+        orig = self._read_canonical_or_verify(patch_va, _HOOK_CANONICAL["ApplyDamage"], "ApplyDamage")
 
         asm = AsmBuilder(cave_va)
         asm.emit(orig)                                   # mov r14d,[rsi+20]; mov eax,[rsi+1C]
@@ -791,7 +881,7 @@ class DOA6LRMemoryEngine:
         assert self.syms and self.cave_base
         patch_va = self.syms.break_helper_va
         cave_va = self.cave_base + CAVE_BREAK_HELPER_OFF
-        orig = self._read_canonical_or_verify(patch_va, b"\x80\x7B\x06\x00\x0F\xB7\xC7", "BreakHelper")
+        orig = self._read_canonical_or_verify(patch_va, _HOOK_CANONICAL["BreakHelper"], "BreakHelper")
 
         asm = AsmBuilder(cave_va)
         asm.emit(b"\x50\x51\x52")                        # push rax; push rcx; push rdx
@@ -817,12 +907,14 @@ class DOA6LRMemoryEngine:
         assert self.syms and self.cave_base
         patch_va = self.syms.score_mul_va
         cave_va = self.cave_base + CAVE_SCORE_MUL_OFF
-        orig = self._read_canonical_or_verify(patch_va, b"\x48\x0F\xAF\x83\x60\x01\x00\x00", "ScoreMul")
+        orig = self._read_canonical_or_verify(patch_va, _HOOK_CANONICAL["ScoreMul"], "ScoreMul")
 
         asm = AsmBuilder(cave_va)
         asm.rip_mem_op(b"\x48\x89\x1D", self.cave_base + CFG_SCORE_TASK_PTR)
         asm.emit(orig)                                   # imul rax, [rbx+0x160]
         asm.emit(b"\x51")                                # push rcx
+        self._emit_online_guard(asm, "online_abort", "online_ok")  # RCX scratch -> online skips modification
+        asm.label("online_ok")
         asm.rip_mem_op(b"\x8B\x0D", self.cave_base + CFG_SCORE_MULT)
         asm.emit(b"\x83\xF9\x01")                        # cmp ecx, 1
         asm.jcc_short(0x7E, "chk_max")
@@ -834,20 +926,30 @@ class DOA6LRMemoryEngine:
         asm.label("done")
         asm.emit(b"\x59")                                # pop rcx
         asm.jmp_abs_rel32(patch_va + len(orig))
+        asm.label("online_abort")
+        asm.emit(b"\x59")                                # pop rcx
+        asm.jmp_abs_rel32(patch_va + len(orig))
         return self._finalize_trampoline(asm, cave_va, patch_va, orig)
 
     def build_timescale_stub(self) -> Tuple[int, bytes, int, bytes, bytes]:
         assert self.syms and self.cave_base
         patch_va = self.syms.timescale_va
         cave_va = self.cave_base + CAVE_TIMESCALE_OFF
-        orig = self._read_canonical_or_verify(patch_va, b"\x8B\x41\x10\xF3\x0F\x10\x49\x14", "TimeScale")
+        orig = self._read_canonical_or_verify(patch_va, _HOOK_CANONICAL["TimeScale"], "TimeScale")
 
         asm = AsmBuilder(cave_va)
         asm.emit(orig)
+        asm.emit(b"\x51")                                # push rcx
+        self._emit_online_guard(asm, "online_abort", "online_ok")
+        asm.label("online_ok")
+        asm.emit(b"\x59")                                # pop rcx
         asm.rip_mem_op(b"\x83\x3D", self.cave_base + CFG_SPEED_ENABLED, b"\x00")
         asm.jcc_short(0x74, "done")
         asm.rip_mem_op(b"\xF3\x0F\x59\x0D", self.cave_base + CFG_SPEED_SCALE)
         asm.label("done")
+        asm.jmp_abs_rel32(patch_va + len(orig))
+        asm.label("online_abort")
+        asm.emit(b"\x59")                                # pop rcx
         asm.jmp_abs_rel32(patch_va + len(orig))
         return self._finalize_trampoline(asm, cave_va, patch_va, orig)
 
@@ -871,86 +973,113 @@ class DOA6LRMemoryEngine:
         for name in list(self.installed_hooks):
             self._uninstall_hook(name)
 
-    def set_damage_flags(self, p1_inf: bool, p2_ohko: bool) -> None:
+    def set_damage_flags(self, p1_inf: bool, p2_ohko: bool) -> bool:
         if p1_inf or p2_ohko:
+            self.require_symbols("ApplyDamage", "FighterMap", "OnlineLobby")
             self.assert_offline()
             self._install_hook("apply_dmg", self.build_apply_damage_stub)
+        ok = True
         if self.cave_base:
-            self.write_u32(self.cave_base + CFG_P1_INF_HP, 1 if p1_inf else 0)
-            self.write_u32(self.cave_base + CFG_P2_OHKO, 1 if p2_ohko else 0)
+            ok = self.write_u32(self.cave_base + CFG_P1_INF_HP, 1 if p1_inf else 0)
+            ok = self.write_u32(self.cave_base + CFG_P2_OHKO, 1 if p2_ohko else 0) and ok
         if p1_inf:
             self.refill_p1_health()
         if not p1_inf and not p2_ohko:
             self._uninstall_hook("apply_dmg")
+        return ok
 
-    def set_break_flags(self, p1_max: bool, p2_empty: bool) -> None:
+    def set_break_flags(self, p1_max: bool, p2_empty: bool) -> bool:
         if p1_max or p2_empty:
+            self.require_symbols("BreakHelper", "FighterMap", "OnlineLobby")
             self.assert_offline()
             self._install_hook("break_helper", self.build_break_helper_stub)
+        ok = True
         if self.cave_base:
-            self.write_u32(self.cave_base + CFG_P1_MAX_BRK, 1 if p1_max else 0)
-            self.write_u32(self.cave_base + CFG_P2_EMPTY_BRK, 1 if p2_empty else 0)
+            ok = self.write_u32(self.cave_base + CFG_P1_MAX_BRK, 1 if p1_max else 0)
+            ok = self.write_u32(self.cave_base + CFG_P2_EMPTY_BRK, 1 if p2_empty else 0) and ok
         if p1_max:
             self.refill_p1_break()
         if p2_empty:
             self.drain_p2_break()
         if not p1_max and not p2_empty:
             self._uninstall_hook("break_helper")
+        return ok
 
-    def set_score_cheat(self, enabled: bool, multiplier: int = 10, max_mode: bool = True) -> None:
+    def set_score_cheat(self, enabled: bool, multiplier: int = 10, max_mode: bool = True) -> bool:
         if enabled:
+            self.require_symbols("ScoreMul", "OnlineLobby")
             self.assert_offline()
             self._install_hook("score_mul", self.build_score_mul_stub)
+        ok = True
         if self.cave_base:
-            self.write_u32(self.cave_base + CFG_SCORE_MULT, max(1, int(multiplier)))
-            self.write_u32(self.cave_base + CFG_SCORE_MAX_MODE, 1 if max_mode else 0)
+            ok = self.write_u32(self.cave_base + CFG_SCORE_MULT, max(1, int(multiplier)))
+            ok = self.write_u32(self.cave_base + CFG_SCORE_MAX_MODE, 1 if max_mode else 0) and ok
         if not enabled:
             self._uninstall_hook("score_mul")
+        return ok
 
-    def set_speed_cheat(self, enabled: bool, scale: float = 1.5) -> None:
+    def set_speed_cheat(self, enabled: bool, scale: float = 1.5) -> bool:
         if enabled:
+            self.require_symbols("TimeScale", "OnlineLobby")
             self.assert_offline()
             self._install_hook("timescale", self.build_timescale_stub)
+        ok = True
         if self.cave_base:
-            self.write_u32(self.cave_base + CFG_SPEED_ENABLED, 1 if enabled else 0)
-            self.write_f32(self.cave_base + CFG_SPEED_SCALE, float(scale))
+            ok = self.write_u32(self.cave_base + CFG_SPEED_ENABLED, 1 if enabled else 0)
+            ok = self.write_f32(self.cave_base + CFG_SPEED_SCALE, float(scale)) and ok
         if not enabled:
             self._uninstall_hook("timescale")
+        return ok
 
-    def _set_static_patch(self, name: str, enabled: bool) -> None:
+    def _set_static_patch(self, name: str, enabled: bool) -> bool:
         if not self.syms:
-            return
+            return False
         if not enabled:
             self._disable_patch(name)
-            return
+            return True
+        self.require_symbols(*(_PATCH_ATTR_SYMBOLS[attr] for attr, _, _ in _STATIC_PATCH_SPECS[name]))
         self.assert_offline()
         entries = [
             (getattr(self.syms, attr), orig, repl)
             for attr, orig, repl in _STATIC_PATCH_SPECS[name]
         ]
         self._enable_patch(name, entries)
+        return True
 
-    def set_freeze_timer(self, enabled: bool) -> None:
-        self._set_static_patch("freeze_timer", enabled)
+    def set_freeze_timer(self, enabled: bool) -> bool:
+        return self._set_static_patch("freeze_timer", enabled)
 
-    def set_always_clear_challenges(self, enabled: bool) -> None:
-        self._set_static_patch("clear_challenges", enabled)
+    def set_always_clear_challenges(self, enabled: bool) -> bool:
+        return self._set_static_patch("clear_challenges", enabled)
 
-    def set_quest_always_3_stars(self, enabled: bool) -> None:
+    def set_quest_always_3_stars(self, enabled: bool) -> bool:
         """Force Quest match end to award win status and all 3 star objectives."""
-        self._set_static_patch("quest_3_stars", enabled)
+        return self._set_static_patch("quest_3_stars", enabled)
 
     def _enable_patch(self, name: str, entries: List[Tuple[int, bytes, bytes]]) -> None:
         if name in self.installed_patches:
             return
+        for idx, (va, expected_orig, repl) in enumerate(entries):
+            if not va:
+                raise RuntimeError(f"Missing symbol for patch '{name}' (site {idx}).")
+            if len(expected_orig) != len(repl):
+                raise RuntimeError(f"Patch '{name}' byte-length mismatch at site {idx}.")
         saved: List[Tuple[int, bytes]] = []
-        for va, expected_orig, repl in entries:
-            cur = self.read_bytes(va, len(expected_orig))
-            if cur != expected_orig and cur != repl:
-                raise RuntimeError(f"Unexpected bytes at patch '{name}' (0x{va:X}): {cur.hex()}")
-            if not self.write_bytes(va, repl, protect_rwx=True):
-                raise RuntimeError(f"Failed applying patch '{name}' at 0x{va:X}")
-            saved.append((va, expected_orig))
+        try:
+            for va, expected_orig, repl in entries:
+                cur = self.read_bytes(va, len(expected_orig))
+                if cur != expected_orig and cur != repl:
+                    raise RuntimeError(f"Unexpected bytes at patch '{name}' (0x{va:X}): {cur.hex()}")
+                if not self.write_bytes(va, repl, protect_rwx=True):
+                    raise RuntimeError(f"Failed applying patch '{name}' at 0x{va:X}")
+                saved.append((va, expected_orig))
+        except Exception:
+            for rva, orig in reversed(saved):
+                try:
+                    self.write_bytes(rva, orig, protect_rwx=True)
+                except Exception:
+                    pass
+            raise
         self.installed_patches[name] = saved
 
     def _disable_patch(self, name: str) -> None:
@@ -964,7 +1093,7 @@ class DOA6LRMemoryEngine:
             self._disable_patch(name)
 
     def is_offline(self) -> Tuple[bool, int]:
-        if not self.syms:
+        if not self.syms or not self.syms.online_obj_ptr_va:
             return True, 255
         obj = self.read_u64(self.syms.online_obj_ptr_va)
         if not obj:
@@ -973,21 +1102,82 @@ class DOA6LRMemoryEngine:
         return flag >= 5, flag
 
     def assert_offline(self) -> None:
+        if self.syms and "OnlineLobby" in self.syms.missing:
+            raise RuntimeError("Offline guard unavailable — OnlineLobby signature missing; cheats locked.")
         offline, flag = self.is_offline()
         if not offline:
             raise RuntimeError(f"Offline guard blocked cheat (online state={flag}).")
 
-    def _read_fighters(self) -> Tuple[Optional[FighterSnapshot], Optional[FighterSnapshot]]:
-        if not self.syms:
+    def _cached_ptr(self, key: str, va: int) -> int:
+        if not va:
+            return 0
+        now = time.monotonic()
+        entry = self._ptr_cache.get(key)
+        if entry and now - entry[0] < _PTR_CACHE_TTL:
+            return entry[1]
+        val = self.read_u64(va)
+        self._ptr_cache[key] = (now, val)
+        return val
+
+    def _read_fighter_fields(
+        self, fighter_ptr: int, read_active: bool = True, cached_active: int = 0
+    ) -> Optional[FighterSnapshot]:
+        if not fighter_ptr:
+            return None
+        buf = self._fighter_block_buf
+        got = self._read_into(fighter_ptr + _FIGHTER_BLOCK_BASE, buf, _FIGHTER_BLOCK_SIZE)
+        if got != _FIGHTER_BLOCK_SIZE:
+            return None
+        brk = _FIGHTER_BREAK.unpack_from(buf, 0)
+        hp = _FIGHTER_HEALTH.unpack_from(buf, _FIGHTER_BLOCK_OFF_HEALTH)
+        status_ptr = _U64.unpack_from(buf, _FIGHTER_BLOCK_OFF_STATUS_PTR)[0]
+        if read_active:
+            active = self.read_u8(status_ptr + _FIGHTER_STATUS_ACTIVE_OFF) if status_ptr else 0
+        else:
+            active = cached_active
+        return FighterSnapshot(
+            fighter_ptr=fighter_ptr,
+            damage_taken=hp[2],
+            max_hp=hp[1],
+            break_cur=brk[0],
+            break_max=brk[1],
+            damage_mode=hp[0],
+            active=active,
+            dmg_active=hp[3],
+        )
+
+    def _read_fighters(self, refresh: bool = False) -> Tuple[Optional[FighterSnapshot], Optional[FighterSnapshot]]:
+        if not self.syms or not self.syms.fighter_map_ptr_va:
             return None, None
+        now = time.monotonic()
+        cache = self._fighter_cache
+        if (
+            not refresh
+            and cache is not None
+            and now - float(cache["time"]) < _FIGHTER_CACHE_TTL
+            and cache["p1"]
+            and cache["p2"]
+        ):
+            p1_fast = self._read_fighter_fields(
+                int(cache["p1"]), read_active=False, cached_active=int(cache.get("a1", 0))
+            )
+            p2_fast = self._read_fighter_fields(
+                int(cache["p2"]), read_active=False, cached_active=int(cache.get("a2", 0))
+            )
+            if p1_fast is not None and p2_fast is not None:
+                return p1_fast, p2_fast
+
         fmap = self.read_u64(self.syms.fighter_map_ptr_va)
         if not fmap:
+            self._fighter_cache = None
             return None, None
         head = self.read_u64(fmap)
         if not head:
+            self._fighter_cache = None
             return None, None
         nodes = self.read_struct(head, _PAIR_U64_SKIP8)
         if not nodes:
+            self._fighter_cache = None
             return None, None
 
         def read_side(node: int, expected_key: int) -> Optional[FighterSnapshot]:
@@ -999,34 +1189,39 @@ class DOA6LRMemoryEngine:
             f = self.read_u64(hdr[2] + 0x88)
             if not f:
                 return None
-            brk = self.read_struct(f + 0x580, _FIGHTER_BREAK)
-            hp = self.read_struct(f + 0x1750, _FIGHTER_HEALTH)
-            if not brk or not hp:
-                return None
-            fstatus = self.read_u64(f + 0xDF0)
-            active = self.read_u8(fstatus + 0x3F0) if fstatus else 0
-            return FighterSnapshot(
-                fighter_ptr=f,
-                damage_taken=hp[2],
-                max_hp=hp[1],
-                break_cur=brk[0],
-                break_max=brk[1],
-                damage_mode=hp[0],
-                active=active,
-                dmg_active=hp[3],
-            )
+            return self._read_fighter_fields(f, read_active=True)
 
-        return read_side(nodes[0], 0), read_side(nodes[1], 1)
+        p1 = read_side(nodes[0], 0)
+        p2 = read_side(nodes[1], 1)
+        self._fighter_cache = {
+            "time": now,
+            "p1": p1.fighter_ptr if p1 else 0,
+            "p2": p2.fighter_ptr if p2 else 0,
+            "a1": p1.active if p1 else 0,
+            "a2": p2.active if p2 else 0,
+        }
+        return p1, p2
 
-    def read_snapshot(self) -> GameSnapshot:
+    def read_snapshot(self, include_global: bool = True) -> GameSnapshot:
         if not self.is_attached or not self.syms:
             return GameSnapshot(attached=False)
         offline, flag = self.is_offline()
-        owner = self.read_u64(self.syms.owner_ptr_va)
-        reward = self.read_u64(self.syms.reward_ptr_va)
-        sg = self.read_u64(self.syms.score_global_ptr_va)
         p1, p2 = self._read_fighters()
+        in_match = bool((p1 and (p1.active or p1.dmg_active)) or (p2 and (p2.active or p2.dmg_active)))
+        if not include_global:
+            return GameSnapshot(
+                attached=True,
+                pid=self.pid,
+                offline=offline,
+                online_flag=flag,
+                in_match=in_match,
+                p1=p1,
+                p2=p2,
+            )
 
+        owner = self._cached_ptr("owner", self.syms.owner_ptr_va)
+        reward = self._cached_ptr("reward", self.syms.reward_ptr_va)
+        sg = self._cached_ptr("score_global", self.syms.score_global_ptr_va)
         owner_vals = self.read_struct(owner + 0x00, _OWNER_ECO) if owner else None
         reward_vals = self.read_struct(reward + 0x10, _REWARD_ECO) if reward else None
 
@@ -1041,7 +1236,7 @@ class DOA6LRMemoryEngine:
             pid=self.pid,
             offline=offline,
             online_flag=flag,
-            in_match=bool((p1 and (p1.active or p1.dmg_active)) or (p2 and (p2.active or p2.dmg_active))),
+            in_match=in_match,
             money=owner_vals[0] if owner_vals else 0,
             owner_exp=owner_vals[1] if owner_vals else 0,
             reward_money=reward_vals[0] if reward_vals else 0,
@@ -1053,64 +1248,82 @@ class DOA6LRMemoryEngine:
         )
 
     def _resolve_fighter_ptr(self, index: int, fighter_ptr: int = 0) -> int:
+        self.require_symbols("FighterMap")
         if fighter_ptr:
             return fighter_ptr
-        fighters = self._read_fighters()
+        fighters = self._read_fighters(refresh=True)
         snap = fighters[index]
         return snap.fighter_ptr if snap else 0
 
-    def set_money(self, amount: int) -> None:
+    def set_money(self, amount: int) -> Optional[int]:
+        self.require_symbols("OwnerStruct")
         self.assert_offline()
-        if not self.syms:
-            return
+        clamped = max(0, min(999999999, int(amount)))
         owner = self.read_u64(self.syms.owner_ptr_va)
-        if owner:
-            self.write_u32(owner + 0x00, max(0, min(999999999, int(amount))))
+        if not owner or not self.write_u32(owner + 0x00, clamped):
+            return None
+        return clamped
 
-    def set_owner_exp(self, amount: int) -> None:
+    def set_owner_exp(self, amount: int) -> Optional[int]:
+        self.require_symbols("OwnerStruct")
         self.assert_offline()
-        if not self.syms:
-            return
+        clamped = max(0, min(999999999, int(amount)))
         owner = self.read_u64(self.syms.owner_ptr_va)
-        if owner:
-            self.write_u32(owner + 0x08, max(0, min(999999999, int(amount))))
+        if not owner or not self.write_u32(owner + 0x08, clamped):
+            return None
+        return clamped
 
-    def set_all_character_points(self, amount: int, count: int = 35) -> None:
+    def set_all_character_points(self, amount: int, count: int = 35) -> Optional[int]:
+        self.require_symbols("SaveData")
         self.assert_offline()
-        if not self.syms:
-            return
+        clamped = max(0, min(9999999, int(amount)))
+        count = max(1, int(count))
         sd = self.read_u64(self.syms.save_data_ptr_va)
-        if sd:
-            val = max(0, min(9999999, int(amount)))
-            self.write_bytes(sd + 0x5EDC, _U32.pack(val) * count)
+        if not sd or not self.write_bytes(sd + 0x5EDC, _U32.pack(clamped) * count):
+            return None
+        return clamped
 
-    def refill_p1_break(self, fighter_ptr: int = 0, break_max: int = 0) -> None:
+    def refill_p1_break(self, fighter_ptr: int = 0, break_max: int = 0) -> bool:
+        self.require_symbols("FighterMap")
         self.assert_offline()
         ptr = self._resolve_fighter_ptr(0, fighter_ptr)
-        if ptr:
-            mx = break_max or self.read_u16(ptr + 0x582)
-            if mx > 0:
-                self.write_u16(ptr + 0x580, mx)
+        if not ptr:
+            return False
+        mx = break_max or self.read_u16(ptr + 0x582)
+        if mx <= 0:
+            return False
+        return self.write_u16(ptr + 0x580, mx)
 
-    def refill_p1_health(self, fighter_ptr: int = 0) -> None:
+    def refill_p1_health(self, fighter_ptr: int = 0) -> bool:
+        self.require_symbols("FighterMap")
         self.assert_offline()
         ptr = self._resolve_fighter_ptr(0, fighter_ptr)
-        if ptr:
-            self.write_u32(ptr + 0x1758, 0)
-            self.write_u64(ptr + 0x5B4, 0)  # Clears both +0x5B4 and +0x5B8 atomically
+        if not ptr:
+            return False
+        ok_dmg = self.write_u32(ptr + 0x1758, 0)
+        ok_extra = self.write_u64(ptr + 0x5B4, 0)  # Clears both +0x5B4 and +0x5B8 atomically
+        return ok_dmg and ok_extra
 
-    def drain_p2_break(self, fighter_ptr: int = 0) -> None:
+    def drain_p2_break(self, fighter_ptr: int = 0) -> bool:
+        self.require_symbols("FighterMap")
         self.assert_offline()
         ptr = self._resolve_fighter_ptr(1, fighter_ptr)
-        if ptr:
-            self.write_u16(ptr + 0x580, 0)
+        if not ptr:
+            return False
+        return self.write_u16(ptr + 0x580, 0)
 
-    def set_live_score(self, value: int) -> None:
+    def set_live_score(self, value: int) -> Optional[int]:
+        self.require_symbols("ScoreMul")
         self.assert_offline()
-        if self.cave_base:
-            st = self.read_u64(self.cave_base + CFG_SCORE_TASK_PTR)
-            if st:
-                self.write_u64(st + 0x168, max(0, int(value)))
+        if not self.cave_base:
+            return None
+        st = self.read_u64(self.cave_base + CFG_SCORE_TASK_PTR)
+        if not st:
+            return None
+        clamped = max(0, min(0xFFFFFFFFFFFFFFFF, int(value)))
+        if not self.write_u64(st + 0x168, clamped):
+            return None
+        return clamped
 
     def hotkey_pressed(self, vk: int) -> bool:
         return bool(self.w32.u32.GetAsyncKeyState(vk) & 0x8000)
